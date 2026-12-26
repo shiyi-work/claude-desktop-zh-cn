@@ -40,6 +40,7 @@ jobs:
           python3 -I -B - <<'PY'
           from pathlib import Path
           import json
+          import math
           import re
 
 
@@ -54,9 +55,16 @@ jobs:
               raise ValueError("非法 JSON 数值")
 
 
+          def finite(token):
+              number = float(token)
+              if not math.isfinite(number):
+                  raise ValueError("浮点数超出可表示范围")
+              return number
+
+
           def parse_resource(raw):
               value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique,
-                                 parse_constant=reject_constant)
+                                 parse_constant=reject_constant, parse_float=finite)
               if not value:
                   raise ValueError("语言资源为空")
               return value
@@ -68,7 +76,9 @@ jobs:
 
 
           # 回归样例与实际文件共用同一个解析器，覆盖嵌套资源、UTF-8 BOM 和版本号字符集。
-          for literal in ("NaN", "Infinity", "-Infinity"):
+          if parse_resource(b'{"key":[1e100]}')["key"][0] != 1e100:
+              raise SystemExit("有限浮点数被误判")
+          for literal in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400"):
               try:
                   parse_resource(('{"key":[' + literal + ']}').encode())
               except ValueError:
