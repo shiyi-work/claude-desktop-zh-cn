@@ -91,6 +91,8 @@ jobs:
               raise SystemExit("非法版本号未被拦截")
 
           root = Path("resources")
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit("资源目录不存在或为符号链接")
           release = None
           for f in root.glob("*.json"):
               if f.is_symlink():
@@ -107,6 +109,10 @@ jobs:
               for loc in ("zh-CN", "zh-TW", "zh-HK"):
                   if not (root / f"{category}-{loc}.json").is_file():
                       raise SystemExit(f"缺少 {category} 的 {loc} 资源")
+          if Path("scripts").is_symlink():
+              raise SystemExit("脚本目录不能是符号链接")
           for f in Path("scripts").rglob("*.py"):
+              if f.is_symlink():
+                  raise SystemExit("脚本不能是符号链接")
               compile(f.read_bytes(), str(f), "exec")
           PY
