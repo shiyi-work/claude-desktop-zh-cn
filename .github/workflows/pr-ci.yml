@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: project-pr-ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: project-pr-ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
@@ -23,49 +23,80 @@ jobs:
       - name: 检出待合并的提交
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.merge_group.head_sha || github.sha }}
           persist-credentials: false
       - name: 校验提交与项目内容
         env:
           QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          expected="$GITHUB_SHA"
           if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
-            test "$GITHUB_SHA" = "$QUEUE_SHA"
+            expected="${QUEUE_SHA:?缺少合并组提交}"
           fi
-          # 校验语言资源与发布元数据，不安装或启动客户端。
+          test "$(git rev-parse HEAD)" = "$expected"
+          set -eo pipefail
+          # 检查语言资源和版本格式，不导入项目或启动客户端。
           python3 -I -B - <<'PY'
           from pathlib import Path
           import json
           import re
 
+
           def unique(pairs):
-              if len(dict(pairs)) != len(pairs):
+              data = dict(pairs)
+              if len(data) != len(pairs):
                   raise ValueError("键名重复")
-              return dict(pairs)
+              return data
 
-          def reject(value):
-              raise ValueError("禁止非标准 JSON 常量")
 
-          for sample in ("NaN", "Infinity", "-Infinity"):
+          def reject_constant(value):
+              raise ValueError("非法 JSON 数值")
+
+
+          def parse_resource(raw):
+              value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique,
+                                 parse_constant=reject_constant)
+              if not value:
+                  raise ValueError("语言资源为空")
+              return value
+
+
+          def valid_release(data):
+              version = data.get("release") if isinstance(data, dict) else None
+              return isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is not None
+
+
+          # 回归样例与实际文件共用同一个解析器，覆盖嵌套资源、UTF-8 BOM 和版本号字符集。
+          for literal in ("NaN", "Infinity", "-Infinity"):
               try:
-                  json.loads(sample, parse_constant=reject)
+                  parse_resource(('{"key":[' + literal + ']}').encode())
               except ValueError:
                   continue
-              raise SystemExit("非法数字未被拦截")
+              raise SystemExit("非法 JSON 常量未被拦截")
+          for prefix in (b"", b"\xef\xbb\xbf"):
+              if not valid_release(parse_resource(prefix + b'{"release":"1.2.3"}')):
+                  raise SystemExit("合法的版本元数据被拒绝")
+          if any(valid_release({"release": item}) for item in ("１.２.３", "1.٢.3", 123)):
+              raise SystemExit("非法版本号未被拦截")
 
           root = Path("resources")
+          release = None
           for f in root.glob("*.json"):
-              if not json.loads(f.read_text(encoding="utf-8-sig"), object_pairs_hook=unique, parse_constant=reject):
-                  raise SystemExit("存在空的语言资源")
+              if f.is_symlink():
+                  raise SystemExit("语言资源不能是符号链接")
+              try:
+                  data = parse_resource(f.read_bytes())
+              except ValueError as exc:
+                  raise SystemExit(f"{f.name} 不是有效的非空 JSON 资源：{exc}") from None
+              if f.name == "release.json":
+                  release = data
+          if not valid_release(release):
+              raise SystemExit("缺少 release.json 或版本格式错误")
           for category in ("desktop", "frontend", "dynamic", "statsig"):
               for loc in ("zh-CN", "zh-TW", "zh-HK"):
                   if not (root / f"{category}-{loc}.json").is_file():
                       raise SystemExit(f"缺少 {category} 的 {loc} 资源")
-          release = json.loads((root / "release.json").read_text())
-          if not re.fullmatch(r"\d+\.\d+\.\d+", release["release"]):
-              raise SystemExit("版本格式错误")
           for f in Path("scripts").rglob("*.py"):
               compile(f.read_bytes(), str(f), "exec")
           PY
